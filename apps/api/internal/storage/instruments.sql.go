@@ -303,6 +303,49 @@ func (q *Queries) ListInstruments(ctx context.Context, arg ListInstrumentsParams
 	return items, nil
 }
 
+const listMissingGlobalInstruments = `-- name: ListMissingGlobalInstruments :many
+SELECT v.ticker::text AS ticker, v.asset_class::text AS asset_class
+FROM (
+    SELECT unnest($1::text[]) AS ticker, unnest($2::text[]) AS asset_class
+) v
+WHERE NOT EXISTS (
+    SELECT 1 FROM instruments i
+    WHERE LOWER(i.ticker) = LOWER(v.ticker) AND i.asset_class = v.asset_class AND i.user_id IS NULL
+)
+`
+
+type ListMissingGlobalInstrumentsParams struct {
+	Tickers      []string
+	AssetClasses []string
+}
+
+type ListMissingGlobalInstrumentsRow struct {
+	Ticker     string
+	AssetClass string
+}
+
+// Returns the (ticker, asset_class) pairs of the parallel input arrays that have
+// no global row yet, spelled exactly as passed in.
+func (q *Queries) ListMissingGlobalInstruments(ctx context.Context, arg ListMissingGlobalInstrumentsParams) ([]ListMissingGlobalInstrumentsRow, error) {
+	rows, err := q.db.Query(ctx, listMissingGlobalInstruments, arg.Tickers, arg.AssetClasses)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListMissingGlobalInstrumentsRow
+	for rows.Next() {
+		var i ListMissingGlobalInstrumentsRow
+		if err := rows.Scan(&i.Ticker, &i.AssetClass); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const searchInstruments = `-- name: SearchInstruments :many
 SELECT id, user_id, ticker, asset_class, currency, name, created_at, updated_at
 FROM instruments

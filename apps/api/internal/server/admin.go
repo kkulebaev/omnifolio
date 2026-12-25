@@ -78,7 +78,7 @@ type adminSeedInstrumentsResponse struct {
 
 // seedInstruments idempotently registers a batch of canonical instruments.
 // Used by the cron service to keep the catalog in sync with its embedded
-// instruments.json. Each item goes through CreateOrGet — pre-existing rows
+// instruments.json. Pre-existing rows
 // (matched by LOWER(ticker) + asset_class) are no-ops.
 func (a *adminHandlers) seedInstruments(w http.ResponseWriter, r *http.Request) {
 	var req adminSeedInstrumentsRequest
@@ -87,20 +87,30 @@ func (a *adminHandlers) seedInstruments(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	resp := adminSeedInstrumentsResponse{}
-	ctx := r.Context()
-	for _, item := range req.Items {
-		if _, err := a.deps.Instrument.CreateOrGet(ctx, instrument.CreateInput{
+	inputs := make([]instrument.CreateInput, len(req.Items))
+	for i, item := range req.Items {
+		inputs[i] = instrument.CreateInput{
 			Ticker:     item.Ticker,
 			AssetClass: item.AssetClass,
 			Currency:   item.Currency,
 			Name:       item.Name,
-		}); err != nil {
-			resp.Failed++
-			resp.Errors = append(resp.Errors, fmt.Sprintf("%s: %v", item.Ticker, err))
-			continue
 		}
-		resp.Processed++
+	}
+	failed, err := a.deps.Instrument.EnsureGlobal(r.Context(), inputs)
+	if err != nil {
+		a.deps.Logger.Error("admin: seed instruments", "err", err)
+		writeAdminError(w, http.StatusInternalServerError, "seed failed")
+		return
+	}
+
+	resp := adminSeedInstrumentsResponse{
+		Processed: len(req.Items) - len(failed),
+		Failed:    len(failed),
+	}
+	for i, item := range req.Items {
+		if err, ok := failed[i]; ok {
+			resp.Errors = append(resp.Errors, fmt.Sprintf("%s: %v", item.Ticker, err))
+		}
 	}
 	a.deps.Logger.Info("admin: instruments seeded",
 		"processed", resp.Processed, "failed", resp.Failed)

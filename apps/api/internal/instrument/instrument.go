@@ -85,13 +85,55 @@ func NewService(q *storage.Queries) *Service {
 	return &Service{q: q}
 }
 
+func (in CreateInput) normalized() CreateInput {
+	in.Ticker = strings.ToUpper(strings.TrimSpace(in.Ticker))
+	in.Currency = strings.ToUpper(strings.TrimSpace(in.Currency))
+	in.Name = strings.TrimSpace(in.Name)
+	return in
+}
+
+// EnsureGlobal makes sure every input exists in the global catalog and returns
+// per-item failures keyed by index in ins. Existing rows are ruled out with a
+// single query because a re-seed normally finds the whole catalog in place;
+// only missing items pay for their own round trips, which also keeps one
+// rejected row from failing the rest.
+func (s *Service) EnsureGlobal(ctx context.Context, ins []CreateInput) (map[int]error, error) {
+	type key struct{ ticker, assetClass string }
+
+	params := storage.ListMissingGlobalInstrumentsParams{
+		Tickers:      make([]string, len(ins)),
+		AssetClasses: make([]string, len(ins)),
+	}
+	for i, in := range ins {
+		params.Tickers[i] = in.normalized().Ticker
+		params.AssetClasses[i] = in.AssetClass
+	}
+	rows, err := s.q.ListMissingGlobalInstruments(ctx, params)
+	if err != nil {
+		return nil, fmt.Errorf("list missing: %w", err)
+	}
+	missing := make(map[key]struct{}, len(rows))
+	for _, r := range rows {
+		missing[key{r.Ticker, r.AssetClass}] = struct{}{}
+	}
+
+	failed := map[int]error{}
+	for i, in := range ins {
+		if _, ok := missing[key{params.Tickers[i], in.AssetClass}]; !ok {
+			continue
+		}
+		if _, err := s.CreateOrGet(ctx, in); err != nil {
+			failed[i] = err
+		}
+	}
+	return failed, nil
+}
+
 // CreateOrGet implements idempotent create of a GLOBAL instrument: if a global
 // row with the same (LOWER(ticker), asset_class) already exists — returns it;
 // otherwise creates a new one. Personal instruments must go through CreatePersonal.
 func (s *Service) CreateOrGet(ctx context.Context, in CreateInput) (Instrument, error) {
-	in.Ticker = strings.ToUpper(strings.TrimSpace(in.Ticker))
-	in.Currency = strings.ToUpper(strings.TrimSpace(in.Currency))
-	in.Name = strings.TrimSpace(in.Name)
+	in = in.normalized()
 
 	existing, err := s.q.GetGlobalInstrumentByTickerAssetClass(ctx, storage.GetGlobalInstrumentByTickerAssetClassParams{
 		Lower:      in.Ticker,
@@ -137,9 +179,7 @@ func (s *Service) CreatePersonal(ctx context.Context, userID uuid.UUID, in Creat
 		return Instrument{}, ErrInvalidAssetClass
 	}
 
-	in.Ticker = strings.ToUpper(strings.TrimSpace(in.Ticker))
-	in.Currency = strings.ToUpper(strings.TrimSpace(in.Currency))
-	in.Name = strings.TrimSpace(in.Name)
+	in = in.normalized()
 
 	id := uuid.Must(uuid.NewV7())
 	row, err := s.q.CreateInstrument(ctx, storage.CreateInstrumentParams{

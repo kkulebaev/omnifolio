@@ -26,7 +26,7 @@ func setupAdmin(t *testing.T) (*adminHandlers, *storage.Queries) {
 		t.Fatalf("migrate: %v", err)
 	}
 	q := storage.New(pool)
-	return &adminHandlers{deps: Deps{Queries: q, Logger: slog.New(slog.DiscardHandler)}}, q
+	return &adminHandlers{deps: Deps{Queries: q, Instrument: instrument.NewService(q), Logger: slog.New(slog.DiscardHandler)}}, q
 }
 
 func postJSON(t *testing.T, h http.HandlerFunc, body any, out any) {
@@ -42,6 +42,48 @@ func postJSON(t *testing.T, h http.HandlerFunc, body any, out any) {
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), out); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSeedInstruments_CreatesMissingAndKeepsExisting(t *testing.T) {
+	ctx := context.Background()
+	a, q := setupAdmin(t)
+	existing, err := a.deps.Instrument.CreateOrGet(ctx, instrument.CreateInput{
+		Ticker: "AAPL", AssetClass: instrument.AssetClassUSStock, Currency: "USD", Name: "Apple",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := adminSeedInstrumentsRequest{Items: []adminSeedInstrument{
+		{Ticker: " aapl ", Name: "Renamed", Currency: "USD", AssetClass: "us_stock"},
+		{Ticker: "BAD", Name: "Bad", Currency: "not-a-ccy", AssetClass: "us_stock"},
+		{Ticker: "aapl", Name: "Apple token", Currency: "USDT", AssetClass: "crypto"},
+		{Ticker: "NEW", Name: "New", Currency: "usd", AssetClass: "us_stock"},
+		{Ticker: "new", Name: "New again", Currency: "USD", AssetClass: "us_stock"},
+	}}
+	// The second pass covers a re-seed over an already populated catalog.
+	for range 2 {
+		var resp adminSeedInstrumentsResponse
+		postJSON(t, a.seedInstruments, req, &resp)
+		if resp.Processed != 4 || resp.Failed != 1 || len(resp.Errors) != 1 || !strings.HasPrefix(resp.Errors[0], "BAD:") {
+			t.Fatalf("resp = %+v, want processed 4 and only BAD failed", resp)
+		}
+	}
+
+	list, err := a.deps.Instrument.List(ctx, uuid.Nil, instrument.ListInput{Scope: instrument.ScopeGlobal, Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if list.Total != 3 {
+		t.Errorf("catalog size = %d, want 3", list.Total)
+	}
+	got, err := q.GetInstrumentByID(ctx, existing.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != "Apple" {
+		t.Errorf("existing name = %q, want it untouched", got.Name)
 	}
 }
 

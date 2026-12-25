@@ -8,6 +8,18 @@ SELECT id, user_id, ticker, asset_class, currency, name, created_at, updated_at
 FROM instruments
 WHERE LOWER(ticker) = LOWER($1) AND asset_class = $2 AND user_id IS NULL;
 
+-- name: ListMissingGlobalInstruments :many
+-- Returns the (ticker, asset_class) pairs of the parallel input arrays that have
+-- no global row yet, spelled exactly as passed in.
+SELECT v.ticker::text AS ticker, v.asset_class::text AS asset_class
+FROM (
+    SELECT unnest(@tickers::text[]) AS ticker, unnest(@asset_classes::text[]) AS asset_class
+) v
+WHERE NOT EXISTS (
+    SELECT 1 FROM instruments i
+    WHERE LOWER(i.ticker) = LOWER(v.ticker) AND i.asset_class = v.asset_class AND i.user_id IS NULL
+);
+
 -- name: GetUserInstrumentByTickerAssetClass :one
 SELECT id, user_id, ticker, asset_class, currency, name, created_at, updated_at
 FROM instruments
