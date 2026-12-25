@@ -223,9 +223,9 @@ func TestSetPrice_GlobalInstrument_404(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := q.UpsertGlobalPrice(ctx, storage.UpsertGlobalPriceParams{
-		ID:    global.ID,
-		Price: decimal.NewFromInt(300),
+	if _, err := q.UpsertGlobalPrices(ctx, storage.UpsertGlobalPricesParams{
+		InstrumentIds: []uuid.UUID{global.ID},
+		Prices:        []decimal.Decimal{decimal.NewFromInt(300)},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -340,9 +340,8 @@ func TestDelete_OK(t *testing.T) {
 	}
 }
 
-// TestAdminUpsertPrice_RejectsPersonal verifies that UpsertGlobalPrice (admin /
-// cron path) returns rows_affected == 0 for a personal instrument and does not
-// modify its price.
+// TestAdminUpsertPrice_RejectsPersonal verifies that UpsertGlobalPrices (admin /
+// cron path) skips a personal instrument and does not modify its price.
 func TestAdminUpsertPrice_RejectsPersonal(t *testing.T) {
 	ctx := context.Background()
 	_, q := setupDB(t)
@@ -360,15 +359,15 @@ func TestAdminUpsertPrice_RejectsPersonal(t *testing.T) {
 	}
 	p0 := priceRow(t, ctx, q, instr.ID)
 
-	rows, err := q.UpsertGlobalPrice(ctx, storage.UpsertGlobalPriceParams{
-		ID:    instr.ID,
-		Price: decimal.NewFromInt(999_999),
+	written, err := q.UpsertGlobalPrices(ctx, storage.UpsertGlobalPricesParams{
+		InstrumentIds: []uuid.UUID{instr.ID},
+		Prices:        []decimal.Decimal{decimal.NewFromInt(999_999)},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rows != 0 {
-		t.Errorf("UpsertGlobalPrice rows_affected = %d, want 0", rows)
+	if len(written) != 0 {
+		t.Errorf("UpsertGlobalPrices wrote %v, want none", written)
 	}
 
 	p1 := priceRow(t, ctx, q, instr.ID)

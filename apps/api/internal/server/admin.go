@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -122,9 +123,21 @@ type adminUpsertPricesResponse struct {
 	Duration string   `json:"duration"`
 }
 
+// Exclusive bounds of the integer part in prices.price NUMERIC(20, 8) and
+// fx_rates.rate NUMERIC(20, 10). Checked before the write because a single
+// overflowing value would fail the whole batch statement.
+var (
+	maxPrice  = decimal.New(1, 12)
+	maxFXRate = decimal.New(1, 10)
+)
+
+// maxCcyLen mirrors fx_rates.from_ccy / to_ccy VARCHAR(8).
+const maxCcyLen = 8
+
 // upsertPrices writes a batch of (instrument_id, price) tuples to the prices
-// table. Each row is independently upserted; per-row failures are counted but
-// don't abort the batch.
+// table in one statement: a round trip per row made the request outlast the
+// cron client's timeout whenever Postgres slowed down. Invalid rows are counted
+// as failed and skipped; a database error fails the whole batch.
 func (a *adminHandlers) upsertPrices(w http.ResponseWriter, r *http.Request) {
 	var req adminUpsertPricesRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -139,28 +152,43 @@ func (a *adminHandlers) upsertPrices(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	resp := adminUpsertPricesResponse{}
 	ctx := r.Context()
+	ids := make([]uuid.UUID, 0, len(req.Prices))
+	prices := make([]decimal.Decimal, 0, len(req.Prices))
+	indexByID := make(map[uuid.UUID]int, len(req.Prices))
 	for _, item := range req.Prices {
 		price, err := decimal.NewFromString(item.Price)
-		if err != nil || price.Sign() < 0 {
+		if err != nil || price.Sign() < 0 || price.Round(8).GreaterThanOrEqual(maxPrice) {
 			resp.Failed++
 			resp.Errors = append(resp.Errors, fmt.Sprintf("%s: invalid price %q", item.InstrumentID, item.Price))
 			continue
 		}
-		rows, err := a.deps.Queries.UpsertGlobalPrice(ctx, storage.UpsertGlobalPriceParams{
-			ID:    item.InstrumentID,
-			Price: price,
+		if i, ok := indexByID[item.InstrumentID]; ok {
+			prices[i] = price
+			continue
+		}
+		indexByID[item.InstrumentID] = len(ids)
+		ids = append(ids, item.InstrumentID)
+		prices = append(prices, price)
+	}
+
+	if len(ids) > 0 {
+		written, err := a.deps.Queries.UpsertGlobalPrices(ctx, storage.UpsertGlobalPricesParams{
+			InstrumentIds: ids,
+			Prices:        prices,
 		})
 		if err != nil {
-			resp.Failed++
-			resp.Errors = append(resp.Errors, fmt.Sprintf("%s: %v", item.InstrumentID, err))
-			continue
+			a.deps.Logger.Error("admin: upsert prices", "err", err)
+			writeAdminError(w, http.StatusInternalServerError, "upsert failed")
+			return
 		}
-		if rows == 0 {
-			resp.Failed++
-			resp.Errors = append(resp.Errors, fmt.Sprintf("%s: instrument not found or personal", item.InstrumentID))
-			continue
+		resp.Updated = len(written)
+		for _, id := range written {
+			delete(indexByID, id)
 		}
-		resp.Updated++
+		for id := range indexByID {
+			resp.Failed++
+			resp.Errors = append(resp.Errors, fmt.Sprintf("%s: instrument not found or personal", id))
+		}
 	}
 	resp.Duration = time.Since(start).String()
 	a.deps.Logger.Info("admin: prices upserted",
@@ -187,8 +215,8 @@ type adminUpsertFXResponse struct {
 }
 
 // upsertFXRates writes a batch of (date, from_ccy, to_ccy, rate) tuples to the
-// fx_rates table. Each row is independently upserted; per-row failures are
-// counted but don't abort the batch.
+// fx_rates table in one statement. Invalid rows are counted as failed and
+// skipped; a database error fails the whole batch.
 func (a *adminHandlers) upsertFXRates(w http.ResponseWriter, r *http.Request) {
 	var req adminUpsertFXRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -203,6 +231,12 @@ func (a *adminHandlers) upsertFXRates(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	resp := adminUpsertFXResponse{}
 	ctx := r.Context()
+	type rateKey struct {
+		date     time.Time
+		from, to string
+	}
+	params := storage.UpsertFxRatesParams{}
+	indexByKey := make(map[rateKey]int, len(req.Rates))
 	for _, item := range req.Rates {
 		date, err := time.Parse("2006-01-02", item.Date)
 		if err != nil {
@@ -211,22 +245,35 @@ func (a *adminHandlers) upsertFXRates(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		rate, err := decimal.NewFromString(item.Rate)
-		if err != nil || rate.Sign() < 0 {
+		if err != nil || rate.Sign() < 0 || rate.Round(10).GreaterThanOrEqual(maxFXRate) {
 			resp.Failed++
 			resp.Errors = append(resp.Errors, fmt.Sprintf("%s/%s: invalid rate %q", item.FromCcy, item.ToCcy, item.Rate))
 			continue
 		}
-		if err := a.deps.Queries.UpsertFxRate(ctx, storage.UpsertFxRateParams{
-			Date:    pgtype.Date{Time: date, Valid: true},
-			FromCcy: strings.ToUpper(item.FromCcy),
-			ToCcy:   strings.ToUpper(item.ToCcy),
-			Rate:    rate,
-		}); err != nil {
+		key := rateKey{date: date, from: strings.ToUpper(item.FromCcy), to: strings.ToUpper(item.ToCcy)}
+		if utf8.RuneCountInString(key.from) > maxCcyLen || utf8.RuneCountInString(key.to) > maxCcyLen {
 			resp.Failed++
-			resp.Errors = append(resp.Errors, fmt.Sprintf("%s/%s: %v", item.FromCcy, item.ToCcy, err))
+			resp.Errors = append(resp.Errors, fmt.Sprintf("%s/%s: invalid currency code", item.FromCcy, item.ToCcy))
 			continue
 		}
-		resp.Updated++
+		if i, ok := indexByKey[key]; ok {
+			params.Rates[i] = rate
+			continue
+		}
+		indexByKey[key] = len(params.Rates)
+		params.Dates = append(params.Dates, pgtype.Date{Time: date, Valid: true})
+		params.FromCcys = append(params.FromCcys, key.from)
+		params.ToCcys = append(params.ToCcys, key.to)
+		params.Rates = append(params.Rates, rate)
+	}
+
+	if len(params.Rates) > 0 {
+		if err := a.deps.Queries.UpsertFxRates(ctx, params); err != nil {
+			a.deps.Logger.Error("admin: upsert fx rates", "err", err)
+			writeAdminError(w, http.StatusInternalServerError, "upsert failed")
+			return
+		}
+		resp.Updated = len(params.Rates)
 	}
 	resp.Duration = time.Since(start).String()
 	a.deps.Logger.Info("admin: fx rates upserted",

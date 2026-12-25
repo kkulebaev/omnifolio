@@ -23,29 +23,49 @@ func (q *Queries) GetPrice(ctx context.Context, instrumentID uuid.UUID) (Price, 
 	return i, err
 }
 
-const upsertGlobalPrice = `-- name: UpsertGlobalPrice :execrows
+const upsertGlobalPrices = `-- name: UpsertGlobalPrices :many
 INSERT INTO prices (instrument_id, price, fetched_at)
-SELECT i.id, $2, now()
-FROM instruments i
-WHERE i.id = $1 AND i.user_id IS NULL
+SELECT i.id, v.price, now()
+FROM (
+    SELECT unnest($1::uuid[]) AS id, unnest($2::numeric[]) AS price
+) v
+JOIN instruments i ON i.id = v.id
+WHERE i.user_id IS NULL
+ORDER BY i.id
 ON CONFLICT (instrument_id) DO UPDATE
 SET price = EXCLUDED.price, fetched_at = EXCLUDED.fetched_at
+RETURNING instrument_id
 `
 
-type UpsertGlobalPriceParams struct {
-	ID    uuid.UUID
-	Price decimal.Decimal
+type UpsertGlobalPricesParams struct {
+	InstrumentIds []uuid.UUID
+	Prices        []decimal.Decimal
 }
 
 // Admin/cron path: only writes when the target instrument is global
-// (user_id IS NULL). rows_affected = 0 means the instrument is missing or
-// personal — admin must not touch personal price rows.
-func (q *Queries) UpsertGlobalPrice(ctx context.Context, arg UpsertGlobalPriceParams) (int64, error) {
-	result, err := q.db.Exec(ctx, upsertGlobalPrice, arg.ID, arg.Price)
+// (user_id IS NULL). Ids absent from the result are missing or personal —
+// admin must not touch personal price rows.
+// The arrays are parallel and instrument_ids must be unique: ON CONFLICT
+// cannot update the same row twice. ORDER BY keeps the lock order stable so
+// overlapping batches don't deadlock.
+func (q *Queries) UpsertGlobalPrices(ctx context.Context, arg UpsertGlobalPricesParams) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, upsertGlobalPrices, arg.InstrumentIds, arg.Prices)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return result.RowsAffected(), nil
+	defer rows.Close()
+	var items []uuid.UUID
+	for rows.Next() {
+		var instrument_id uuid.UUID
+		if err := rows.Scan(&instrument_id); err != nil {
+			return nil, err
+		}
+		items = append(items, instrument_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const upsertPersonalPrice = `-- name: UpsertPersonalPrice :execrows
@@ -87,7 +107,7 @@ type UpsertPriceParams struct {
 }
 
 // Low-level upsert with no ownership check. Internal use only; service-level
-// callers should use UpsertGlobalPrice (admin/cron path) or UpsertPersonalPrice
+// callers should use UpsertGlobalPrices (admin/cron path) or UpsertPersonalPrice
 // (user-driven path) so ownership is enforced at the SQL level.
 func (q *Queries) UpsertPrice(ctx context.Context, arg UpsertPriceParams) error {
 	_, err := q.db.Exec(ctx, upsertPrice, arg.InstrumentID, arg.Price)

@@ -87,3 +87,37 @@ func (q *Queries) UpsertFxRate(ctx context.Context, arg UpsertFxRateParams) erro
 	)
 	return err
 }
+
+const upsertFxRates = `-- name: UpsertFxRates :exec
+INSERT INTO fx_rates (date, from_ccy, to_ccy, rate)
+SELECT v.date, v.from_ccy, v.to_ccy, v.rate
+FROM (
+    SELECT
+        unnest($1::date[]) AS date,
+        unnest($2::text[]) AS from_ccy,
+        unnest($3::text[]) AS to_ccy,
+        unnest($4::numeric[]) AS rate
+) v
+ORDER BY v.date, v.from_ccy, v.to_ccy
+ON CONFLICT (date, from_ccy, to_ccy) DO UPDATE SET rate = EXCLUDED.rate
+`
+
+type UpsertFxRatesParams struct {
+	Dates    []pgtype.Date
+	FromCcys []string
+	ToCcys   []string
+	Rates    []decimal.Decimal
+}
+
+// The arrays are parallel and (date, from_ccy, to_ccy) must be unique within
+// the batch: ON CONFLICT cannot update the same row twice. ORDER BY keeps the
+// lock order stable so overlapping batches don't deadlock.
+func (q *Queries) UpsertFxRates(ctx context.Context, arg UpsertFxRatesParams) error {
+	_, err := q.db.Exec(ctx, upsertFxRates,
+		arg.Dates,
+		arg.FromCcys,
+		arg.ToCcys,
+		arg.Rates,
+	)
+	return err
+}
